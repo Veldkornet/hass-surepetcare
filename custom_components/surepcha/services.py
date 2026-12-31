@@ -3,6 +3,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 import voluptuous as vol
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from surepcio.devices import Pet
 from surepcio.enums import ModifyDeviceTag, PetDeviceLocationProfile, PetLocation
@@ -60,6 +61,7 @@ async def async_set_debug_logging(call):
 )
 async def async_set_control(call):
     coordinator = get_coordinator(call.hass, call.data.get("device_id"))
+    require_fresh(coordinator)
     await coordinator.client.api(
         coordinator._device.set_control(**call.data.get("control"))
     )
@@ -78,6 +80,7 @@ async def async_set_control(call):
 async def async_set_tag(call):
     device_coordinator = get_coordinator(call.hass, call.data.get("device_id"))
     pet_coordinator = get_coordinator(call.hass, call.data.get("pet_id"))
+    require_fresh(device_coordinator, pet_coordinator)
     await device_coordinator.client.api(
         device_coordinator._device.set_tag(
             pet_coordinator._device.tag, ModifyDeviceTag[call.data.get("action")]
@@ -99,6 +102,7 @@ async def set_pet_access_mode(call) -> None:
     """Set pet access mode to indoor or outdoor"""
     device_coordinator = get_coordinator(call.hass, call.data.get("device_id"))
     pet_coordinator = get_coordinator(call.hass, call.data.get("pet_id"))
+    require_fresh(device_coordinator, pet_coordinator)
     await pet_coordinator.client.api(
         pet_coordinator._device.set_profile(
             device_coordinator._device.id,
@@ -119,6 +123,7 @@ async def set_pet_access_mode(call) -> None:
 async def set_pet_position(call) -> None:
     """Set pet position to inside or outside"""
     pet_coordinator = get_coordinator(call.hass, call.data.get("pet_id"))
+    require_fresh(pet_coordinator)
     device: Pet = pet_coordinator._device
     await pet_coordinator.client.api(
         device.set_position(PetLocation[call.data.get("action")])
@@ -137,6 +142,12 @@ async def refresh_device(call) -> None:
     """Refresh a pet or device"""
     device_coordinator = get_coordinator(call.hass, call.data.get("device_id"))
     await device_coordinator.async_refresh()
+
+
+def require_fresh(*coordinators: SurePetCareDeviceDataUpdateCoordinator) -> None:
+    """Refuse to write based on cached data."""
+    if any(coordinator.is_cached is True for coordinator in coordinators):
+        raise HomeAssistantError("Sure Petcare data is still loading, try again")
 
 
 def get_coordinator(hass, device_id) -> SurePetCareDeviceDataUpdateCoordinator:

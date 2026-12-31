@@ -1,5 +1,6 @@
 """TODO."""
 
+import asyncio
 import logging
 from typing import Any
 
@@ -13,6 +14,7 @@ from homeassistant.helpers.typing import ConfigType
 from surepcio import Household, SurePetcareClient
 from surepcio.security.exceptions import ApiError, AuthenticationError
 
+from .cache import async_load_cache, async_remove_cache, async_save_cache
 from .const import (
     CLIENT_DEVICE_ID,
     DOMAIN,
@@ -30,6 +32,10 @@ from .parallel import api_parallel, gather_or_cancel
 from .services import _service_registry
 
 logger = logging.getLogger(__name__)
+
+# Delays between attempts to replace cached data with fresh data.
+REFRESH_RETRY_SECONDS = 15
+REFRESH_RETRY_MAX_SECONDS = 300
 
 # This integration is only configurable through config entries, not YAML.
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -87,10 +93,8 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
     return True
 
 
-async def setup_devices(
-    hass, entry
-) -> tuple[SurePetcareClient, list[Any], list[Household]]:
-    """Setup devices for a config entry."""
+async def login(hass, entry) -> SurePetcareClient:
+    """Create the client for a config entry. Does not contact the API."""
     client: SurePetcareClient = SurePetcareClient()
     try:
         logged_in = await client.login(
@@ -115,31 +119,64 @@ async def setup_devices(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, close_client)
     )
     entry.async_on_unload(close_client)
+    return client
+
+
+async def fetch_devices(
+    client: SurePetcareClient, entry, raw: dict[str, Any]
+) -> tuple[list[Any], list[Household]]:
+    """Fetch the entry's pets, devices and households.
+
+    raw receives the lists as the API returned them, for the cache.
+    """
+    raw.update(households=[], pets={}, devices={})
+    household_id = entry.data.get(HOUSEHOLD_ID)
+    if household_id:
+        all_households: list[Household] = await client.api(Household.get_households())
+        households = [h for h in all_households if h.id == household_id]
+    else:
+        # Legacy entries pre-dating per-household splits have no HOUSEHOLD_ID;
+        # load all households so the entry keeps working until the user reconfigures.
+        households = await client.api(Household.get_households())
+    entities = []
+    for household in households:
+        # Copy now: the library adds its own objects to household.data below.
+        raw["households"].append(dict(household.data))
+        pet_entries: list[Any] = []
+        device_entries: list[Any] = []
+        pets, devices = await gather_or_cancel(
+            api_parallel(
+                client,
+                household.get_pets(),
+                use_list_status=True,
+                list_entries=pet_entries,
+            ),
+            api_parallel(client, household.get_devices(), list_entries=device_entries),
+        )
+        entities.extend(pets)
+        entities.extend(devices)
+        # An empty capture for a non-empty result means nothing was captured.
+        if len(pet_entries) >= len(pets) and len(device_entries) >= len(devices):
+            raw["pets"][str(household.id)] = pet_entries
+            raw["devices"][str(household.id)] = device_entries
+
+        # Bind pet device assignments, which needs both of the above
+        await gather_or_cancel(
+            *(client.api(cmd) for cmd in household.fetch_pet_device_assignments())
+        )
+    return entities, households
+
+
+async def setup_devices(
+    hass, entry, raw: dict[str, Any] | None = None
+) -> tuple[SurePetcareClient, list[Any], list[Household]]:
+    """Setup devices for a config entry."""
+    client = await login(hass, entry)
     # Fetch initial devices
     try:
-        household_id = entry.data.get(HOUSEHOLD_ID)
-        if household_id:
-            all_households: list[Household] = await client.api(
-                Household.get_households()
-            )
-            households = [h for h in all_households if h.id == household_id]
-        else:
-            # Legacy entries pre-dating per-household splits have no HOUSEHOLD_ID;
-            # load all households so the entry keeps working until the user reconfigures.
-            households = await client.api(Household.get_households())
-        entities = []
-        for household in households:
-            pets, devices = await gather_or_cancel(
-                api_parallel(client, household.get_pets()),
-                api_parallel(client, household.get_devices()),
-            )
-            entities.extend(pets)
-            entities.extend(devices)
-
-            # Bind pet device assignments, which needs both of the above
-            await gather_or_cancel(
-                *(client.api(cmd) for cmd in household.fetch_pet_device_assignments())
-            )
+        entities, households = await fetch_devices(
+            client, entry, {} if raw is None else raw
+        )
         await client.close()
     except AuthenticationError as exc:
         await client.close()
@@ -155,6 +192,57 @@ async def setup_devices(
     return client, entities, households
 
 
+def _registered_details(device: Any) -> tuple[Any, ...]:
+    """What setup writes to the registries or captures from a device."""
+    info = device.entity_info
+    photo = info.photo.location if info.photo else None
+    return (device.name, info.parent_device_id, photo)
+
+
+async def refresh_from_api(
+    hass: HomeAssistant,
+    entry: SurePetcareConfigEntry,
+    client: SurePetcareClient,
+    coordinators: list[SurePetCareDeviceDataUpdateCoordinator],
+) -> None:
+    """Replace cached data with fresh data, retrying until it arrives."""
+    delay = REFRESH_RETRY_SECONDS
+    while True:
+        raw: dict[str, Any] = {}
+        try:
+            entities, _ = await fetch_devices(client, entry, raw)
+            break
+        except Exception as exc:
+            if isinstance(exc, AuthenticationError) or (
+                isinstance(exc, ApiError) and exc.status == 401
+            ):
+                entry.async_start_reauth(hass)
+                return
+            logger.warning(
+                "Could not refresh the cached devices, retrying in %s seconds",
+                delay,
+                exc_info=True,
+            )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, REFRESH_RETRY_MAX_SECONDS)
+
+    fresh = {(device.product_id, device.id): device for device in entities}
+    cached = {(c._device.product_id, c._device.id): c for c in coordinators}
+    if fresh.keys() != cached.keys() or any(
+        _registered_details(fresh[key]) != _registered_details(c._device)
+        for key, c in cached.items()
+    ):
+        logger.info("Pets or devices changed, reloading")
+        # Without a cache the reload has to fetch, so it cannot loop.
+        await async_remove_cache(hass, entry)
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+        return
+
+    await async_save_cache(hass, entry, raw)
+    for key, coordinator in cached.items():
+        coordinator.apply_fresh(fresh[key])
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: SurePetcareConfigEntry,
@@ -162,7 +250,14 @@ async def async_setup_entry(
     """Set up surepetcare from a config entry."""
     logger.info("async_setup_entry called for entry_id=%s", entry.entry_id)
 
-    client, entities, households = await setup_devices(hass, entry)
+    cache = await async_load_cache(hass, entry)
+    if cache is None:
+        raw: dict[str, Any] = {}
+        client, entities, households = await setup_devices(hass, entry, raw)
+        await async_save_cache(hass, entry, raw)
+    else:
+        client = await login(hass, entry)
+        entities, households = cache
     # Not sure if needed so disable for now
     # remove_stale_devices(hass, entry, entities)
 
@@ -176,10 +271,12 @@ async def async_setup_entry(
         for household in households
     ]
 
-    # setup_devices() has just refreshed every device and pet, so seed the
-    # coordinators with that data instead of fetching it all again.
     for device_coordinator, device in zip(coordinators, entities, strict=True):
-        device_coordinator.async_set_updated_data(device)
+        if cache is None:
+            # Just fetched, so seed with it instead of fetching it all again.
+            device_coordinator.async_set_updated_data(device)
+        else:
+            device_coordinator.seed_from_cache()
 
     # Timeline coordinators are supplementary (bus events only, no entities
     # depend on them), so don't hold up setup for their first poll. A failed
@@ -209,7 +306,21 @@ async def async_setup_entry(
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    if cache is not None:
+        entry.async_create_background_task(
+            hass,
+            refresh_from_api(hass, entry, client, coordinators),
+            f"{DOMAIN} refresh {entry.entry_id}",
+        )
+
     return True
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: SurePetcareConfigEntry
+) -> None:
+    """Delete what the entry stored."""
+    await async_remove_cache(hass, entry)
 
 
 async def async_unload_entry(

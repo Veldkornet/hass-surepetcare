@@ -237,7 +237,7 @@ class SurePetCareSelect(SurePetCareBaseEntity, SelectEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return cast(bool, self._device.available)
+        return cast(bool, self._device.available) and not self.coordinator.is_cached
 
     async def async_select_option(self, option: str) -> None:
         # If command then write with it
