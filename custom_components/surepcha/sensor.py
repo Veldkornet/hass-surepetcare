@@ -1,6 +1,5 @@
 """Support for Sure Petcare sensors."""
 
-import logging
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast
@@ -13,7 +12,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import PERCENTAGE, UnitOfMass, UnitOfVolume
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -42,7 +40,7 @@ from .entity import (
     SurePetCareBaseEntity,
     SurePetCareBaseEntityDescription,
 )
-from .feeding_timeline import PetFeedingStats
+from .feeding_timeline import PetFeedingStats, clean_household_name
 from .helper import (
     abs_sum_attr,
     avg_attr,
@@ -50,8 +48,6 @@ from .helper import (
     option_name,
     stringify,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def get_device_location(entry_options, position, key, default):
@@ -444,6 +440,10 @@ async def async_setup_entry(
         for description in SENSORS.get(coordinator.product_id, ())
     ]
 
+    household_names = {
+        timeline.household.id: clean_household_name(timeline.household.data.get("name"))
+        for timeline in entry.runtime_data.timeline_coordinators
+    }
     feeding_timeline_coordinators: dict[int, SurePetCareFeedingTimelineCoordinator] = {}
     for coordinator in coordinators:
         if coordinator.product_id != ProductId.PET:
@@ -452,18 +452,19 @@ async def async_setup_entry(
         feeding_timeline_coordinator = feeding_timeline_coordinators.get(household_id)
         if feeding_timeline_coordinator is None:
             feeding_timeline_coordinator = SurePetCareFeedingTimelineCoordinator(
-                hass, entry, coordinator.client, household_id
+                hass,
+                entry,
+                coordinator.client,
+                household_id,
+                household_names.get(household_id),
             )
-            # Supplementary data - a failure here shouldn't block the sensor
-            # platform; it just keeps retrying on its own update_interval.
-            try:
-                await feeding_timeline_coordinator.async_config_entry_first_refresh()
-            except ConfigEntryNotReady:
-                logger.warning(
-                    "Initial feeding-timeline refresh failed for household %s; "
-                    "will keep retrying in the background",
-                    household_id,
-                )
+            # Walking back through today's timeline is slow, so don't hold up
+            # setup for it. Entities are unavailable until the data arrives.
+            entry.async_create_background_task(
+                hass,
+                feeding_timeline_coordinator.async_refresh(),
+                f"{DOMAIN} feeding timeline {household_id}",
+            )
             feeding_timeline_coordinators[household_id] = feeding_timeline_coordinator
 
             pet_photos = {
@@ -579,6 +580,9 @@ class SurePetCareTimelineSensorBase(
             cast(bool, self._pet.available)
             and super().available
             and self._feeding_timeline_coordinator.last_update_success
+            # No data yet must not read as 0: TOTAL_INCREASING would treat
+            # that as a reset and count the day twice.
+            and self._feeding_timeline_coordinator.data is not None
         )
 
     def _events_attribute(self) -> list[dict[str, Any]]:
@@ -671,6 +675,11 @@ class SurePetCareHouseholdActivitySensor(
         self._pet_photos = pet_photos
         self._device_photos = device_photos
         self._attr_unique_id = f"household-{household_id}-activity_today"
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return super().available and self.coordinator.data is not None
 
     @property
     def device_info(self) -> DeviceInfo:

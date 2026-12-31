@@ -78,10 +78,6 @@ class SurePetCareDeviceDataUpdateCoordinator(DataUpdateCoordinator[T]):
         self.client = client
         self._exception: Exception | None = None
 
-    async def _async_setup(self):
-        """Fetch initial data for the device."""
-        await self._async_update_data()
-
     async def _async_update_data(self) -> Any:
         """Fetch data from the api for a specific device."""
         logger.debug(
@@ -227,6 +223,7 @@ class SurePetCareFeedingTimelineCoordinator(
         entry: SurePetcareConfigEntry,
         client: SurePetcareClient,
         household_id: int,
+        household_name: str | None = None,
     ) -> None:
         """Initialize household feeding-timeline coordinator."""
         super().__init__(
@@ -242,7 +239,7 @@ class SurePetCareFeedingTimelineCoordinator(
         )
         self.client = client
         self.household_id = household_id
-        self.household_name: str | None = None
+        self.household_name = household_name
         self._today_date: date | None = None
         self._cursor: int | None = None
         self._pending_cursor: int | None = None
