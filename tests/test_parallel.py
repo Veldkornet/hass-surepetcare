@@ -83,3 +83,31 @@ async def test_gather_or_cancel_limits_concurrency() -> None:
 
     assert await gather_or_cancel(*(request(n) for n in numbers)) == numbers
     assert peak == MAX_CONCURRENT
+
+
+async def test_api_parallel_builds_pets_from_the_list() -> None:
+    """Pets with a status in the list need no request of their own, and end up
+    the same as if they had been fetched. The one without is still fetched."""
+    pet = load_json_value_fixture("pet.json")
+    pet = pet[0] if isinstance(pet, list) else pet
+    status = {"feeding": {"device_id": 5, "at": "2026-08-27T10:00:00+00:00"}}
+    infos = [{**pet["entity_info"], "id": pet_id} for pet_id in (1, 2, 3)]
+    listed = [{**infos[0], "status": status}, {**infos[1], "status": status}, infos[2]]
+    requested: list[str] = []
+
+    async def request(self, method, endpoint, **kwargs):
+        requested.append(endpoint.rsplit("/api/", 1)[-1])
+        data = listed if endpoint.endswith("/pet") else {"status": status}
+        return SurePetcareResponse(data={"data": data}, status=200, reason="OK")
+
+    client = SurePetcareClient()
+    client._token, client._device_id = "token", "device"
+    with patch.object(SurePetcareClient, "_request", request):
+        pets = await api_parallel(
+            client, Household({"id": 1}).get_pets(), use_list_status=True
+        )
+
+    assert requested == ["pet", "pet/3"]
+    assert [p.id for p in pets] == [1, 2, 3]
+    assert pets[0].status.last_activity.device_id == 5
+    assert pets[0].status.model_dump() == pets[2].status.model_dump()

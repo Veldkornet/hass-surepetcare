@@ -7,7 +7,10 @@ from typing import Any, TypeVar
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
 from homeassistant.util import dt as dt_util
 from surepcio import Household, SurePetcareClient
 from surepcio.devices.device import SurePetCareBase
@@ -77,9 +80,29 @@ class SurePetCareDeviceDataUpdateCoordinator(DataUpdateCoordinator[T]):
         self.product_id = self._device.product_id
         self.client = client
         self._exception: Exception | None = None
+        # True while the device is only known from the cache.
+        self.is_cached = False
+
+    def seed_from_cache(self) -> None:
+        """Hold a cached device: known, but unavailable until refreshed."""
+        self.data = self._device
+        self.is_cached = True
+        self.last_update_success = False
+
+    def apply_fresh(self, device: SurePetCareBase) -> None:
+        """Take over fresh data in place; entities hold on to the same object."""
+        self._device.entity_info = device.entity_info
+        self._device.status = device.status
+        self._device.control = device.control
+        self.is_cached = False
+        self.async_set_updated_data(self._device)
 
     async def _async_update_data(self) -> Any:
         """Fetch data from the api for a specific device."""
+        if self.is_cached:
+            # A single poll can't complete a cached device (pets would lack
+            # their assigned devices), so wait for the full refresh.
+            raise UpdateFailed("Waiting for the first full refresh")
         logger.debug(
             "Fetching data for device %s (id=%s)", self._device.name, self._device.id
         )

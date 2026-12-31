@@ -122,6 +122,7 @@ class DummyHousehold:
     """A dummy household for use in integration tests."""
 
     id = "dummy_household_id"
+    data: ClassVar = {"id": "dummy_household_id"}
     name = "Dummy Household"
     product_id = "FEEDER_CONNECT"  # Add this attribute for compatibility
     product = ProductId.FEEDER_CONNECT
