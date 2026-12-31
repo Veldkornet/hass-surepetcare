@@ -304,14 +304,16 @@ async def async_setup_entry(
     entry.runtime_data = SurePetCareRuntimeData(
         device_coordinators=coordinators, timeline_coordinators=timeline_coordinators
     )
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
     if cache is not None:
+        # Start before the platforms: during a Home Assistant start they can
+        # take seconds, which the fetch would otherwise be added to.
         entry.async_create_background_task(
             hass,
             refresh_from_api(hass, entry, client, coordinators),
             f"{DOMAIN} refresh {entry.entry_id}",
         )
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
 
