@@ -74,7 +74,6 @@ async def test_setup_login_error(
     client.close.assert_awaited_once()
 
 
-@pytest.mark.parametrize("method", ["_async_setup", "_async_update_data"])
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
@@ -86,11 +85,10 @@ async def test_setup_login_error(
 async def test_device_auth_error(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
-    method: str,
     error: Exception,
     expected: type[Exception],
 ) -> None:
-    """Device initialization and polling surface authentication failures."""
+    """Device polling surfaces authentication failures."""
     client = MagicMock()
     client.api = AsyncMock(side_effect=error)
     coordinator = SurePetCareDeviceDataUpdateCoordinator(
@@ -98,7 +96,7 @@ async def test_device_auth_error(
     )
 
     with pytest.raises(expected):
-        await getattr(coordinator, method)()
+        await coordinator._async_update_data()
 
 
 @pytest.mark.parametrize(

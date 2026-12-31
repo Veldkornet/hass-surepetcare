@@ -135,6 +135,11 @@ def _split_by_food_type(
     return wet, dry, other
 
 
+def clean_household_name(name: Any) -> str | None:
+    """Return the name stripped of whitespace, or None if there isn't one."""
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
 async def fetch_household_name(
     client: SurePetcareClient, household_id: int
 ) -> str | None:
@@ -150,7 +155,7 @@ async def fetch_household_name(
             exc_info=True,
         )
         return None
-    return name.strip() if isinstance(name, str) and name.strip() else None
+    return clean_household_name(name)
 
 
 def _first_id(entities: list[TimelineEntityInfo]) -> int | None:

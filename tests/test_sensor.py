@@ -1,11 +1,17 @@
+import asyncio
 from unittest.mock import patch
 
 import pytest
 from freezegun import freeze_time
-from homeassistant.const import Platform
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import STATE_UNAVAILABLE, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from syrupy.assertion import SnapshotAssertion
+
+from custom_components.surepcha.feeding_timeline import (
+    fetch_household_timeline_today,
+)
 
 from . import initialize_entry
 from .support import MockConfigEntry, snapshot_platform
@@ -127,3 +133,78 @@ async def test_feeding_sensors_reflect_real_timeline_events(
             "sensor.test_household_245684_household_activity_today"
         )
         assert activity_245684.state == "1"
+
+
+@patch("custom_components.surepcha.PLATFORMS", [Platform.SENSOR])
+@pytest.mark.usefixtures("enable_custom_integrations")
+@pytest.mark.usefixtures("entity_registry_enabled_default")
+@pytest.mark.asyncio
+async def test_setup_does_not_wait_for_feeding_history(
+    hass: HomeAssistant,
+    mock_client,
+    mock_config_entry: MockConfigEntry,
+    mock_devices,
+    mock_pets,
+) -> None:
+    """Setup finishes while the timeline walk is still running, and the feeding
+    sensors stay unavailable (not 0) until it completes."""
+    release = asyncio.Event()
+
+    async def slow_fetch(client, household_id):
+        await release.wait()
+        return await fetch_household_timeline_today(client, household_id)
+
+    entity_ids = (
+        "sensor.maui_feedings_today",
+        "sensor.maui_food_today",
+        "sensor.test_household_222527_household_activity_today",
+    )
+    await hass.config.async_set_time_zone("UTC")
+    with (
+        freeze_time("2026-08-27T12:00:00+00:00"),
+        patch(
+            "custom_components.surepcha.coordinator.fetch_household_timeline_today",
+            slow_fetch,
+        ),
+    ):
+        await initialize_entry(
+            hass, mock_client, mock_config_entry, mock_devices, mock_pets
+        )
+
+        assert mock_config_entry.state is ConfigEntryState.LOADED
+        for entity_id in entity_ids:
+            assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+        release.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert [hass.states.get(entity_id).state for entity_id in entity_ids] == [
+            "1",
+            "13.0",
+            "2",
+        ]
+
+
+@patch("custom_components.surepcha.PLATFORMS", [Platform.SENSOR])
+@pytest.mark.usefixtures("enable_custom_integrations")
+@pytest.mark.asyncio
+async def test_setup_does_not_refetch_devices(
+    hass: HomeAssistant,
+    mock_client,
+    mock_config_entry: MockConfigEntry,
+    mock_devices,
+    mock_pets,
+) -> None:
+    """Devices and pets already fetched by setup_devices() are not fetched again."""
+    with patch(
+        "custom_components.surepcha.coordinator."
+        "SurePetCareDeviceDataUpdateCoordinator._async_update_data"
+    ) as update:
+        await initialize_entry(
+            hass, mock_client, mock_config_entry, mock_devices, mock_pets
+        )
+
+    update.assert_not_awaited()
+    coordinators = mock_config_entry.runtime_data.device_coordinators
+    assert coordinators
+    assert all(c.data is c._device and c.last_update_success for c in coordinators)

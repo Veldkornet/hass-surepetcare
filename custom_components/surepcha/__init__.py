@@ -1,6 +1,5 @@
 """TODO."""
 
-import asyncio
 import logging
 from typing import Any
 
@@ -170,12 +169,10 @@ async def async_setup_entry(
         for household in households
     ]
 
-    await asyncio.gather(
-        *[
-            coordinator.async_config_entry_first_refresh()
-            for coordinator in coordinators
-        ]
-    )
+    # setup_devices() has just refreshed every device and pet, so seed the
+    # coordinators with that data instead of fetching it all again.
+    for device_coordinator, device in zip(coordinators, entities, strict=True):
+        device_coordinator.async_set_updated_data(device)
 
     # Timeline coordinators are supplementary (bus events only, no entities
     # depend on them), so a failure here must not raise ConfigEntryNotReady
