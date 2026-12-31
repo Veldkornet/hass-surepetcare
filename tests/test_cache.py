@@ -230,3 +230,34 @@ async def test_failed_refresh_is_retried_and_single_polls_wait(
             await hass.async_block_till_done(wait_background_tasks=True)
 
     assert _hub_state(hass) == "on"
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_fresh_data_is_not_held_up_by_slow_platforms(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, api: FakeApi
+) -> None:
+    """The fetch runs while platforms are still setting up, and entities added
+    after it finished come up with the fresh data."""
+    await _set_up(hass, mock_config_entry)
+    platforms = asyncio.Event()
+    forward = hass.config_entries.async_forward_entry_setups
+
+    async def slow_forward(entry, names):
+        await platforms.wait()
+        await forward(entry, names)
+
+    api.household_requests = 0
+    with patch.object(hass.config_entries, "async_forward_entry_setups", slow_forward):
+        reload = hass.async_create_task(
+            hass.config_entries.async_reload(mock_config_entry.entry_id)
+        )
+        async with asyncio.timeout(5):
+            while not api.household_requests:
+                await asyncio.sleep(0.01)
+
+            platforms.set()
+            assert await reload
+            await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert _hub_state(hass) == "on"
+    assert STATE_UNAVAILABLE not in _select_states(hass)
