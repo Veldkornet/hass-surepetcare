@@ -96,6 +96,9 @@ class DummyConfigEntry:
     def async_on_unload(self, callback):
         self.unload_callbacks.append(callback)
 
+    def async_create_background_task(self, hass, target, name):
+        return hass.loop.create_task(target, name=name)
+
 
 class DummyHass:
     """A dummy Home Assistant instance for integration tests."""
@@ -133,9 +136,9 @@ class DummyHousehold:
     def get_devices(self) -> str:
         return "devices_command"
 
-    def fetch_pet_device_assignments(self) -> None:
+    def fetch_pet_device_assignments(self) -> list:
         """Mirror the upstream household API used during setup."""
-        return
+        return []
 
     def get_timeline(self, since_id=None, before_id=None, page_size=None) -> str:
         """Mirror the upstream household timeline API used during setup."""

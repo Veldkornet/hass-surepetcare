@@ -26,6 +26,7 @@ from .coordinator import (
     SurePetCareRuntimeData,
 )
 from .migration import migrate_household_split, migrate_legacy_manual_properties
+from .parallel import api_parallel, gather_or_cancel
 from .services import _service_registry
 
 logger = logging.getLogger(__name__)
@@ -128,11 +129,17 @@ async def setup_devices(
             households = await client.api(Household.get_households())
         entities = []
         for household in households:
-            entities.extend(await client.api(household.get_pets()))
-            entities.extend(await client.api(household.get_devices()))
+            pets, devices = await gather_or_cancel(
+                api_parallel(client, household.get_pets()),
+                api_parallel(client, household.get_devices()),
+            )
+            entities.extend(pets)
+            entities.extend(devices)
 
-            # Bind pet device assignments
-            await client.api(household.fetch_pet_device_assignments())
+            # Bind pet device assignments, which needs both of the above
+            await gather_or_cancel(
+                *(client.api(cmd) for cmd in household.fetch_pet_device_assignments())
+            )
         await client.close()
     except AuthenticationError as exc:
         await client.close()
@@ -175,19 +182,15 @@ async def async_setup_entry(
         device_coordinator.async_set_updated_data(device)
 
     # Timeline coordinators are supplementary (bus events only, no entities
-    # depend on them), so a failure here must not raise ConfigEntryNotReady
-    # and trigger the whole entry's fast setup-retry loop; it keeps retrying
-    # on its own update_interval like any other failed coordinator refresh.
+    # depend on them), so don't hold up setup for their first poll. A failed
+    # one is retried on the coordinator's own update_interval.
     for coordinator in timeline_coordinators:
         entry.async_on_unload(coordinator.async_add_listener(lambda: None))
-        try:
-            await coordinator.async_config_entry_first_refresh()
-        except ConfigEntryNotReady:
-            logger.warning(
-                "Initial timeline refresh failed for household %s; "
-                "will keep retrying in the background",
-                coordinator.household.id,
-            )
+        entry.async_create_background_task(
+            hass,
+            coordinator.async_refresh(),
+            f"{DOMAIN} timeline {coordinator.household.id}",
+        )
 
     device_registry = dr.async_get(hass)
     for c in coordinators:
